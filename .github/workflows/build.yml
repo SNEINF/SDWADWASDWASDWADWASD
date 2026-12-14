@@ -1,1 +1,92 @@
+name: Build Hypersonic A10 KVM Kernel
 
+on:
+  workflow_dispatch: # تشغيل يدوي من زر Run workflow في تبويب Actions
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout your repo (for optional config_a10)
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git bc bison flex libssl-dev make python3 python-is-python3 \
+            libelf-dev gcc-aarch64-linux-gnu cpio tar gzip xz-utils
+
+      - name: Clone Hypersonic Kernel and Exynos KVM Patch
+        run: |
+          git clone --depth=1 https://github.com/topser9/kernel_samsung_universal7885.git kernel
+          git clone --depth=1 https://github.com/sleirsgoevy/exynos-kvm-patch.git kvm-patch
+
+      - name: Prepare .config for Galaxy A10
+        working-directory: kernel
+        run: |
+          if [ -f "../config_a10" ]; then
+            echo "Using user-supplied config_a10..."
+            cp ../config_a10 .config
+          else
+            echo "Searching for A10 defconfig in kernel source..."
+            DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -iname "*a10*" | head -n 1)
+            if [ -z "$DEFCONFIG" ]; then
+              echo "No A10 defconfig found! Listing available configs:"
+              ls -la arch/arm64/configs
+              exit 1
+            fi
+            echo "Using defconfig: $DEFCONFIG"
+            cp "$DEFCONFIG" .config
+          fi
+
+      - name: Apply Exynos KVM Patch (with reject logs if hunks differ)
+        working-directory: kernel
+        run: |
+          echo "=== Applying kvm.patch ==="
+          git apply --reject --whitespace=fix ../kvm-patch/kvm.patch || true
+          find . -name "*.rej" -print -exec cat {} + | tee ../patch_rejects.log || true
+
+      - name: Configure Kernel (Disable TIMA/RKP/UH & Enable KVM)
+        working-directory: kernel
+        run: |
+          chmod +x scripts/config
+          # تعطيل حمايات سامسونج المتعارضة مع KVM
+          ./scripts/config --disable CONFIG_TIMA || true
+          ./scripts/config --disable CONFIG_TIMA_RKP || true
+          ./scripts/config --disable CONFIG_RKP_CFP || true
+          ./scripts/config --disable CONFIG_UH || true
+          ./scripts/config --disable CONFIG_UH_RKP || true
+          ./scripts/config --disable CONFIG_UH_LKMAUTH || true
+          # تفعيل KVM
+          ./scripts/config --enable CONFIG_VIRTUALIZATION
+          ./scripts/config --enable CONFIG_KVM
+          ./scripts/config --enable CONFIG_KVM_ARM_HOST || true
+          ./scripts/config --enable CONFIG_VHOST_NET || true
+          make ARCH=arm64 olddefconfig
+          grep -E "CONFIG_KVM|CONFIG_VIRTUALIZATION|CONFIG_RKP|CONFIG_TIMA|CONFIG_UH" .config | tee ../kvm_config_check.log
+
+      - name: Build Kernel Image (ARM64)
+        working-directory: kernel
+        continue-on-error: true
+        run: |
+          if [ -d "prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin" ]; then
+            export PATH="$PWD/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin:$PATH"
+            export CROSS_COMPILE=aarch64-linux-android-
+          else
+            export CROSS_COMPILE=aarch64-linux-gnu-
+          fi
+          make ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE -j$(nproc) Image 2>&1 | tee ../build.log
+
+      - name: Upload Kernel Image & Logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: a10-hypersonic-kvm-output
+          path: |
+            kernel/arch/arm64/boot/Image
+            kernel/.config
+            build.log
+            patch_rejects.log
+            kvm_config_check.log
+          if-no-files-found: ignore
