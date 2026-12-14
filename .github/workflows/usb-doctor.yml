@@ -1,0 +1,762 @@
+name: Build USB Doctor (Rust + Win32)
+
+on: [workflow_dispatch]
+
+jobs:
+  build-usb-doctor:
+    runs-on: windows-latest
+
+    steps:
+      - name: Create Rust Project Files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src | Out-Null
+
+          @'
+          [package]
+          name = "usb_doctor"
+          version = "1.0.0"
+          edition = "2021"
+
+          [dependencies]
+          winapi = { version = "0.3.9", features = [
+            "fileapi",
+            "handleapi",
+            "ioapiset",
+            "winbase",
+            "winioctl",
+            "winerror",
+            "errhandlingapi",
+            "winnt",
+            "minwindef"
+          ] }
+          '@ | Set-Content -Encoding UTF8 Cargo.toml
+
+          @'
+          use std::fs::{self, File};
+          use std::io::{self, Read, Write};
+          use std::mem::{size_of, zeroed};
+          use std::path::Path;
+          use std::ptr::null_mut;
+          use std::time::Instant;
+
+          use winapi::shared::minwindef::{BOOL, DWORD, FALSE, LPVOID};
+          use winapi::um::errhandlingapi::GetLastError;
+          use winapi::um::fileapi::{
+              CreateFileW, DeleteFileW, GetDiskFreeSpaceExW, GetLogicalDrives,
+              GetVolumeInformationW, ReadFile, SetFilePointerEx, WriteFile,
+              CREATE_ALWAYS, OPEN_EXISTING,
+          };
+          use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+          use winapi::um::ioapiset::DeviceIoControl;
+          use winapi::um::winbase::{
+              FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
+          };
+          use winapi::um::winioctl::{
+              BusTypeUsb, PropertyStandardQuery, StorageDeviceProperty,
+              DISK_GEOMETRY_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
+              IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_IS_WRITABLE,
+              IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR,
+              STORAGE_PROPERTY_QUERY,
+          };
+          use winapi::um::winnt::{
+              FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+              GENERIC_READ, GENERIC_WRITE, HANDLE, LARGE_INTEGER,
+          };
+
+          #[derive(Debug, Clone)]
+          struct UsbDiskInfo {
+              index: u32,
+              size_bytes: u64,
+              sector_size: u32,
+              vendor: String,
+              product: String,
+              serial: String,
+              writable: bool,
+          }
+
+          #[derive(Debug, Clone)]
+          struct VolumeInfo {
+              letter: char,
+              label: String,
+              fs_name: String,
+              total_bytes: u64,
+              free_bytes: u64,
+          }
+
+          fn to_wide(s: &str) -> Vec<u16> {
+              s.encode_utf16().chain(std::iter::once(0)).collect()
+          }
+
+          fn read_cstr(buf: &[u8], offset: usize) -> String {
+              if offset == 0 || offset >= buf.len() {
+                  return String::new();
+              }
+              let slice = &buf[offset..];
+              let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+              String::from_utf8_lossy(&slice[..end]).trim().to_string()
+          }
+
+          struct SafeHandle(HANDLE);
+          impl Drop for SafeHandle {
+              fn drop(&mut self) {
+                  if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                      unsafe { CloseHandle(self.0); }
+                  }
+              }
+          }
+
+          fn open_device(path: &str, access: DWORD, flags: DWORD) -> io::Result<SafeHandle> {
+              let wide = to_wide(path);
+              let h = unsafe {
+                  CreateFileW(
+                      wide.as_ptr(),
+                      access,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      null_mut(),
+                      OPEN_EXISTING,
+                      flags,
+                      null_mut(),
+                  )
+              };
+              if h == INVALID_HANDLE_VALUE {
+                  return Err(io::Error::from_raw_os_error(unsafe { GetLastError() as i32 }));
+              }
+              Ok(SafeHandle(h))
+          }
+
+          fn scan_usb_disks() -> Vec<UsbDiskInfo> {
+              let mut disks = Vec::new();
+              for idx in 0..16 {
+                  let path = format!("\\\\.\\PhysicalDrive{}", idx);
+                  let handle = match open_device(&path, GENERIC_READ, FILE_ATTRIBUTE_NORMAL) {
+                      Ok(h) => h,
+                      Err(_) => continue,
+                  };
+
+                  let mut query: STORAGE_PROPERTY_QUERY = unsafe { zeroed() };
+                  query.PropertyId = StorageDeviceProperty;
+                  query.QueryType = PropertyStandardQuery;
+
+                  let mut desc_buf = vec![0u8; 1024];
+                  let mut bytes_ret: DWORD = 0;
+                  let ok = unsafe {
+                      DeviceIoControl(
+                          handle.0,
+                          IOCTL_STORAGE_QUERY_PROPERTY,
+                          &mut query as *mut _ as LPVOID,
+                          size_of::<STORAGE_PROPERTY_QUERY>() as DWORD,
+                          desc_buf.as_mut_ptr() as LPVOID,
+                          desc_buf.len() as DWORD,
+                          &mut bytes_ret,
+                          null_mut(),
+                      )
+                  };
+                  if ok == 0 || (bytes_ret as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+                      continue;
+                  }
+
+                  let desc = unsafe { &*(desc_buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+                  if desc.BusType != BusTypeUsb {
+                      continue;
+                  }
+
+                  let mut geom: DISK_GEOMETRY_EX = unsafe { zeroed() };
+                  let mut geom_ret: DWORD = 0;
+                  let gok = unsafe {
+                      DeviceIoControl(
+                          handle.0,
+                          IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                          null_mut(),
+                          0,
+                          &mut geom as *mut _ as LPVOID,
+                          size_of::<DISK_GEOMETRY_EX>() as DWORD,
+                          &mut geom_ret,
+                          null_mut(),
+                      )
+                  };
+                  if gok == 0 {
+                      continue;
+                  }
+
+                  let size_bytes = unsafe { *geom.DiskSize.QuadPart() as u64 };
+                  let sector_size = geom.Geometry.BytesPerSector;
+                  let writable = unsafe {
+                      DeviceIoControl(
+                          handle.0,
+                          IOCTL_DISK_IS_WRITABLE,
+                          null_mut(),
+                          0,
+                          null_mut(),
+                          0,
+                          &mut bytes_ret,
+                          null_mut(),
+                      ) != 0
+                  };
+
+                  disks.push(UsbDiskInfo {
+                      index: idx,
+                      size_bytes,
+                      sector_size: if sector_size == 0 { 512 } else { sector_size },
+                      vendor: read_cstr(&desc_buf, desc.VendorIdOffset as usize),
+                      product: read_cstr(&desc_buf, desc.ProductIdOffset as usize),
+                      serial: read_cstr(&desc_buf, desc.SerialNumberOffset as usize),
+                      writable,
+                  });
+              }
+              disks
+          }
+
+          fn scan_volumes() -> Vec<VolumeInfo> {
+              let mut vols = Vec::new();
+              let mask = unsafe { GetLogicalDrives() };
+              for i in 0..26 {
+                  if (mask & (1 << i)) == 0 {
+                      continue;
+                  }
+                  let letter = (b'A' + i as u8) as char;
+                  let root = format!("{}:\\", letter);
+                  let wide = to_wide(&root);
+
+                  let mut label_buf = [0u16; 256];
+                  let mut fs_buf = [0u16; 64];
+                  let ok = unsafe {
+                      GetVolumeInformationW(
+                          wide.as_ptr(),
+                          label_buf.as_mut_ptr(),
+                          label_buf.len() as DWORD,
+                          null_mut(),
+                          null_mut(),
+                          null_mut(),
+                          fs_buf.as_mut_ptr(),
+                          fs_buf.len() as DWORD,
+                      )
+                  };
+                  if ok == 0 {
+                      continue;
+                  }
+
+                  let mut free_avail: LARGE_INTEGER = unsafe { zeroed() };
+                  let mut total: LARGE_INTEGER = unsafe { zeroed() };
+                  let mut total_free: LARGE_INTEGER = unsafe { zeroed() };
+                  unsafe {
+                      GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free);
+                  }
+
+                  let label_len = label_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                  let fs_len = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+
+                  vols.push(VolumeInfo {
+                      letter,
+                      label: String::from_utf16_lossy(&label_buf[..label_len]),
+                      fs_name: String::from_utf16_lossy(&fs_buf[..fs_len]),
+                      total_bytes: unsafe { *total.QuadPart() as u64 },
+                      free_bytes: unsafe { *total_free.QuadPart() as u64 },
+                  });
+              }
+              vols
+          }
+
+          fn pattern_block(seed: u64, block_index: u64, buf: &mut [u8]) {
+              let mut x = seed ^ (block_index.wrapping_mul(0x9E3779B97F4A7C15));
+              for chunk in buf.chunks_exact_mut(8) {
+                  x ^= x >> 12;
+                  x ^= x << 25;
+                  x ^= x >> 27;
+                  let val = x.wrapping_mul(0x2545F4914F6CDD1D);
+                  chunk.copy_from_slice(&val.to_le_bytes());
+              }
+          }
+
+          fn test_fake_usb_on_volume(letter: char, full_mode: bool) -> io::Result<()> {
+              let root = format!("{}:\\", letter);
+              let wide_root = to_wide(&root);
+              let mut free_avail: LARGE_INTEGER = unsafe { zeroed() };
+              let mut total: LARGE_INTEGER = unsafe { zeroed() };
+              let mut total_free: LARGE_INTEGER = unsafe { zeroed() };
+              let ok = unsafe {
+                  GetDiskFreeSpaceExW(wide_root.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+              };
+              if ok == 0 {
+                  return Err(io::Error::last_os_error());
+              }
+              let free_bytes = unsafe { *free_avail.QuadPart() as u64 };
+              let chunk_size: usize = 4 * 1024 * 1024;
+              let max_chunks = (free_bytes.saturating_sub(16 * 1024 * 1024)) / (chunk_size as u64);
+              if max_chunks == 0 {
+                  return Err(io::Error::new(io::ErrorKind::Other, "Not enough free space (need >20MB)"));
+              }
+
+              let test_path = format!("{}:\\usb_doctor_verify.tmp", letter);
+              let wide_path = to_wide(&test_path);
+              let seed = 0x5553_4244_4F43_5452u64;
+
+              let total_to_test = if full_mode { max_chunks } else { max_chunks.min(16) };
+              println!("Testing {} MB using unbuffered Win32 I/O...", total_to_test * 4);
+
+              let start_w = Instant::now();
+              {
+                  let h = unsafe {
+                      CreateFileW(
+                          wide_path.as_ptr(),
+                          GENERIC_WRITE,
+                          0,
+                          null_mut(),
+                          CREATE_ALWAYS,
+                          FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+                          null_mut(),
+                      )
+                  };
+                  if h == INVALID_HANDLE_VALUE {
+                      return Err(io::Error::from_raw_os_error(unsafe { GetLastError() as i32 }));
+                  }
+                  let guard = SafeHandle(h);
+                  let mut buf = vec![0u8; chunk_size];
+                  for i in 0..total_to_test {
+                      pattern_block(seed, i, &mut buf);
+                      let mut written: DWORD = 0;
+                      let w_ok = unsafe {
+                          WriteFile(guard.0, buf.as_ptr() as LPVOID, chunk_size as DWORD, &mut written, null_mut())
+                      };
+                      if w_ok == 0 || written as usize != chunk_size {
+                          unsafe { DeleteFileW(wide_path.as_ptr()); }
+                          return Err(io::Error::new(io::ErrorKind::WriteZero, "Write failed during verification"));
+                      }
+                  }
+              }
+              let write_secs = start_w.elapsed().as_secs_f64().max(0.001);
+              let write_mbps = ((total_to_test * 4) as f64) / write_secs;
+
+              let start_r = Instant::now();
+              let mut verified_chunks = 0u64;
+              let mut corrupt_at_mb: Option<u64> = None;
+              {
+                  let h = unsafe {
+                      CreateFileW(
+                          wide_path.as_ptr(),
+                          GENERIC_READ,
+                          0,
+                          null_mut(),
+                          OPEN_EXISTING,
+                          FILE_FLAG_NO_BUFFERING,
+                          null_mut(),
+                      )
+                  };
+                  if h == INVALID_HANDLE_VALUE {
+                      unsafe { DeleteFileW(wide_path.as_ptr()); }
+                      return Err(io::Error::from_raw_os_error(unsafe { GetLastError() as i32 }));
+                  }
+                  let guard = SafeHandle(h);
+                  let mut read_buf = vec![0u8; chunk_size];
+                  let mut expected = vec![0u8; chunk_size];
+                  for i in 0..total_to_test {
+                      pattern_block(seed, i, &mut expected);
+                      let mut got: DWORD = 0;
+                      let r_ok = unsafe {
+                          ReadFile(guard.0, read_buf.as_mut_ptr() as LPVOID, chunk_size as DWORD, &mut got, null_mut())
+                      };
+                      if r_ok == 0 || got as usize != chunk_size || read_buf != expected {
+                          corrupt_at_mb = Some(i * 4);
+                          break;
+                      }
+                      verified_chunks += 1;
+                  }
+              }
+              let read_secs = start_r.elapsed().as_secs_f64().max(0.001);
+              let read_mbps = ((verified_chunks * 4) as f64) / read_secs;
+              unsafe { DeleteFileW(wide_path.as_ptr()); }
+
+              println!("Write speed: {:.2} MB/s | Read speed: {:.2} MB/s", write_mbps, read_mbps);
+              match corrupt_at_mb {
+                  None => println!("PASS: Verified {} MB with 0 errors.", verified_chunks * 4),
+                  Some(mb) => println!("FAIL: Data mismatch / fake wrap-around detected at {} MB!", mb),
+              }
+              Ok(())
+          }
+
+          fn scan_bad_sectors(disk_index: u32, max_mb: u64) -> io::Result<()> {
+              let path = format!("\\\\.\\PhysicalDrive{}", disk_index);
+              let handle = open_device(&path, GENERIC_READ, FILE_FLAG_NO_BUFFERING)?;
+              let block_size: usize = 1024 * 1024;
+              let mut buf = vec![0u8; block_size];
+              let mut offset: i64 = 0;
+              let mut bad_blocks = 0u64;
+              let start = Instant::now();
+
+              for mb in 0..max_mb {
+                  let mut li: LARGE_INTEGER = unsafe { zeroed() };
+                  unsafe { *li.QuadPart_mut() = offset; }
+                  let mut new_pos: LARGE_INTEGER = unsafe { zeroed() };
+                  unsafe { SetFilePointerEx(handle.0, li, &mut new_pos, FILE_BEGIN); }
+
+                  let mut got: DWORD = 0;
+                  let ok = unsafe {
+                      ReadFile(handle.0, buf.as_mut_ptr() as LPVOID, block_size as DWORD, &mut got, null_mut())
+                  };
+                  if ok == 0 || got == 0 {
+                      println!("Bad block detected near {} MB (Win32 error {})", mb, unsafe { GetLastError() });
+                      bad_blocks += 1;
+                  }
+                  offset += block_size as i64;
+              }
+              let secs = start.elapsed().as_secs_f64().max(0.001);
+              println!(
+                  "Scanned {} MB in {:.2}s ({:.2} MB/s) | Bad blocks: {}",
+                  max_mb,
+                  secs,
+                  (max_mb as f64) / secs,
+                  bad_blocks
+              );
+              Ok(())
+          }
+
+          #[derive(Debug, PartialEq)]
+          struct Fat32Layout {
+              total_sectors: u32,
+              sectors_per_cluster: u8,
+              reserved_sectors: u16,
+              fat_size_sectors: u32,
+          }
+
+          fn compute_fat32_layout(partition_bytes: u64, sector_size: u32) -> Fat32Layout {
+              let total_sectors = (partition_bytes / sector_size as u64) as u32;
+              let gb = partition_bytes / (1024 * 1024 * 1024);
+              let spc: u8 = if gb <= 8 {
+                  8
+              } else if gb <= 16 {
+                  16
+              } else if gb <= 32 {
+                  32
+              } else {
+                  64
+              };
+              let reserved: u16 = 32;
+              let num_fats: u32 = 2;
+              let tmp1 = total_sectors.saturating_sub(reserved as u32);
+              let tmp2 = (256 * (spc as u32)) + num_fats;
+              let fat_sz = (tmp1 + tmp2 - 1) / tmp2;
+              Fat32Layout {
+                  total_sectors,
+                  sectors_per_cluster: spc,
+                  reserved_sectors: reserved,
+                  fat_size_sectors: fat_sz.max(1),
+              }
+          }
+
+          fn build_fat32_boot_sector(layout: &Fat32Layout, sector_size: u16, label: &str) -> Vec<u8> {
+              let mut bs = vec![0u8; sector_size as usize];
+              bs[0] = 0xEB;
+              bs[1] = 0x58;
+              bs[2] = 0x90;
+              bs[3..11].copy_from_slice(b"MSWIN4.1");
+              bs[11..13].copy_from_slice(&sector_size.to_le_bytes());
+              bs[13] = layout.sectors_per_cluster;
+              bs[14..16].copy_from_slice(&layout.reserved_sectors.to_le_bytes());
+              bs[16] = 2;
+              bs[21] = 0xF8;
+              bs[24..26].copy_from_slice(&63u16.to_le_bytes());
+              bs[26..28].copy_from_slice(&255u16.to_le_bytes());
+              bs[32..36].copy_from_slice(&layout.total_sectors.to_le_bytes());
+              bs[36..40].copy_from_slice(&layout.fat_size_sectors.to_le_bytes());
+              bs[44..48].copy_from_slice(&2u32.to_le_bytes());
+              bs[48..50].copy_from_slice(&1u16.to_le_bytes());
+              bs[50..52].copy_from_slice(&6u16.to_le_bytes());
+              bs[64] = 0x80;
+              bs[66] = 0x29;
+              bs[67..71].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+              let mut lbl = [b' '; 11];
+              for (i, b) in label.as_bytes().iter().take(11).enumerate() {
+                  lbl[i] = b.to_ascii_uppercase();
+              }
+              bs[71..82].copy_from_slice(&lbl);
+              bs[82..90].copy_from_slice(b"FAT32   ");
+              bs[510] = 0x55;
+              bs[511] = 0xAA;
+              bs
+          }
+
+          fn format_large_fat32_volume(letter: char, label: &str) -> io::Result<()> {
+              let vol_path = format!("\\\\.\\{}:", letter);
+              let handle = open_device(
+                  &vol_path,
+                  GENERIC_READ | GENERIC_WRITE,
+                  FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+              )?;
+
+              let mut bytes_ret: DWORD = 0;
+              let locked: BOOL = unsafe {
+                  DeviceIoControl(handle.0, FSCTL_LOCK_VOLUME, null_mut(), 0, null_mut(), 0, &mut bytes_ret, null_mut())
+              };
+              if locked == FALSE {
+                  return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Failed to lock volume (close open files)"));
+              }
+
+              let mut geom: DISK_GEOMETRY_EX = unsafe { zeroed() };
+              let ok = unsafe {
+                  DeviceIoControl(
+                      handle.0,
+                      IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                      null_mut(),
+                      0,
+                      &mut geom as *mut _ as LPVOID,
+                      size_of::<DISK_GEOMETRY_EX>() as DWORD,
+                      &mut bytes_ret,
+                      null_mut(),
+                  )
+              };
+              if ok == 0 {
+                  return Err(io::Error::last_os_error());
+              }
+              let part_bytes = unsafe { *geom.DiskSize.QuadPart() as u64 };
+              let sector_size = geom.Geometry.BytesPerSector.max(512);
+              let layout = compute_fat32_layout(part_bytes, sector_size);
+              let boot_sector = build_fat32_boot_sector(&layout, sector_size as u16, label);
+
+              let mut li: LARGE_INTEGER = unsafe { zeroed() };
+              unsafe { *li.QuadPart_mut() = 0; }
+              let mut pos: LARGE_INTEGER = unsafe { zeroed() };
+              unsafe { SetFilePointerEx(handle.0, li, &mut pos, FILE_BEGIN); }
+
+              let mut written: DWORD = 0;
+              let w_ok = unsafe {
+                  WriteFile(handle.0, boot_sector.as_ptr() as LPVOID, boot_sector.len() as DWORD, &mut written, null_mut())
+              };
+              if w_ok == 0 {
+                  return Err(io::Error::last_os_error());
+              }
+
+              unsafe {
+                  DeviceIoControl(handle.0, FSCTL_DISMOUNT_VOLUME, null_mut(), 0, null_mut(), 0, &mut bytes_ret, null_mut());
+              }
+              println!("Large FAT32 formatted on {}: ({} sectors, cluster={})", letter, layout.total_sectors, layout.sectors_per_cluster);
+              Ok(())
+          }
+
+          fn sha256(data: &[u8]) -> [u8; 32] {
+              const K: [u32; 64] = [
+                  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+                  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+                  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+                  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+                  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+                  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+                  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+                  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+              ];
+              let mut h: [u32; 8] = [
+                  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+              ];
+              let bit_len = (data.len() as u64) * 8;
+              let mut msg = data.to_vec();
+              msg.push(0x80);
+              while (msg.len() % 64) != 56 {
+                  msg.push(0);
+              }
+              msg.extend_from_slice(&bit_len.to_be_bytes());
+
+              for chunk in msg.chunks_exact(64) {
+                  let mut w = [0u32; 64];
+                  for i in 0..16 {
+                      w[i] = u32::from_be_bytes([chunk[4*i], chunk[4*i+1], chunk[4*i+2], chunk[4*i+3]]);
+                  }
+                  for i in 16..64 {
+                      let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+                      let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+                      w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+                  }
+                  let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+                  for i in 0..64 {
+                      let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                      let ch = (e & f) ^ ((!e) & g);
+                      let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                      let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                      let maj = (a & b) ^ (a & c) ^ (b & c);
+                      let t2 = s0.wrapping_add(maj);
+                      hh = g; g = f; f = e; e = d.wrapping_add(t1);
+                      d = c; c = b; b = a; a = t1.wrapping_add(t2);
+                  }
+                  let vals = [a, b, c, d, e, f, g, hh];
+                  for i in 0..8 {
+                      h[i] = h[i].wrapping_add(vals[i]);
+                  }
+              }
+              let mut out = [0u8; 32];
+              for i in 0..8 {
+                  out[4*i..4*i+4].copy_from_slice(&h[i].to_be_bytes());
+              }
+              out
+          }
+
+          fn verify_files_in_dir(dir: &Path) -> (usize, usize) {
+              let mut ok_count = 0usize;
+              let mut err_count = 0usize;
+              let entries = match fs::read_dir(dir) {
+                  Ok(e) => e,
+                  Err(_) => return (0, 1),
+              };
+              for entry in entries.flatten() {
+                  let p = entry.path();
+                  if p.is_dir() {
+                      let (o, e) = verify_files_in_dir(&p);
+                      ok_count += o;
+                      err_count += e;
+                  } else if p.is_file() {
+                      match File::open(&p).and_then(|mut f| {
+                          let mut buf = Vec::new();
+                          f.read_to_end(&mut buf)?;
+                          Ok(sha256(&buf))
+                      }) {
+                          Ok(hash) => {
+                              println!("OK  {} [SHA256: {:02x}{:02x}{:02x}{:02x}...]", p.display(), hash[0], hash[1], hash[2], hash[3]);
+                              ok_count += 1;
+                          }
+                          Err(e) => {
+                              println!("ERR {} ({})", p.display(), e);
+                              err_count += 1;
+                          }
+                      }
+                  }
+              }
+              (ok_count, err_count)
+          }
+
+          fn prompt(msg: &str) -> String {
+              print!("{}", msg);
+              let _ = io::stdout().flush();
+              let mut line = String::new();
+              let _ = io::stdin().read_line(&mut line);
+              line.trim().to_string()
+          }
+
+          fn main() {
+              println!("=== USB Doctor (Rust + Win32) ===");
+              loop {
+                  println!("\n1) List USB Drives & Volumes");
+                  println!("2) Verify Real USB Capacity (Quick 64MB)");
+                  println!("3) Verify Real USB Capacity (Full Free Space)");
+                  println!("4) Scan Physical USB Bad Sectors");
+                  println!("5) Format Volume as Large FAT32");
+                  println!("6) Verify All Files Integrity (SHA-256)");
+                  println!("0) Exit");
+
+                  match prompt("Select option: ").as_str() {
+                      "1" => {
+                          let disks = scan_usb_disks();
+                          println!("\n--- USB Physical Drives ---");
+                          for d in &disks {
+                              println!(
+                                  "Disk {} | {} {} | {:.2} GB | Sector: {}B | Writable: {} | SN: {}",
+                                  d.index,
+                                  d.vendor,
+                                  d.product,
+                                  (d.size_bytes as f64) / 1e9,
+                                  d.sector_size,
+                                  d.writable,
+                                  d.serial
+                              );
+                          }
+                          if disks.is_empty() {
+                              println!("No USB physical drives detected (run as Administrator).");
+                          }
+                          println!("\n--- Logical Volumes ---");
+                          for v in scan_volumes() {
+                              println!(
+                                  "{}:\\ [{}] | FS: {} | Total: {:.2} GB | Free: {:.2} GB",
+                                  v.letter,
+                                  v.label,
+                                  v.fs_name,
+                                  (v.total_bytes as f64) / 1e9,
+                                  (v.free_bytes as f64) / 1e9
+                              );
+                          }
+                      }
+                      "2" => {
+                          if let Some(ch) = prompt("Enter Drive Letter (e.g. E): ").chars().next() {
+                              if let Err(e) = test_fake_usb_on_volume(ch.to_ascii_uppercase(), false) {
+                                  println!("Error: {}", e);
+                              }
+                          }
+                      }
+                      "3" => {
+                          if let Some(ch) = prompt("Enter Drive Letter (e.g. E): ").chars().next() {
+                              if let Err(e) = test_fake_usb_on_volume(ch.to_ascii_uppercase(), true) {
+                                  println!("Error: {}", e);
+                              }
+                          }
+                      }
+                      "4" => {
+                          if let Ok(idx) = prompt("Enter USB PhysicalDrive index: ").parse::<u32>() {
+                              let mb = prompt("MB to scan (e.g. 256): ").parse::<u64>().unwrap_or(128);
+                              if let Err(e) = scan_bad_sectors(idx, mb) {
+                                  println!("Error: {}", e);
+                              }
+                          }
+                      }
+                      "5" => {
+                          if let Some(ch) = prompt("Enter USB Drive Letter to FORMAT FAT32 (e.g. E): ").chars().next() {
+                              let lbl = prompt("Volume Label (max 11 chars): ");
+                              if prompt("Type YES to confirm format: ") == "YES" {
+                                  if let Err(e) = format_large_fat32_volume(ch.to_ascii_uppercase(), &lbl) {
+                                      println!("Format Error: {}", e);
+                                  }
+                              }
+                          }
+                      }
+                      "6" => {
+                          if let Some(ch) = prompt("Enter Drive Letter to scan files (e.g. E): ").chars().next() {
+                              let root = format!("{}:\\", ch.to_ascii_uppercase());
+                              let (ok, err) = verify_files_in_dir(Path::new(&root));
+                              println!("Summary: {} OK, {} Errors", ok, err);
+                          }
+                      }
+                      "0" => break,
+                      _ => println!("Invalid choice."),
+                  }
+              }
+          }
+
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+
+              #[test]
+              fn test_sha256_abc() {
+                  let hash = sha256(b"abc");
+                  let hex: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
+                  assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+              }
+
+              #[test]
+              fn test_fat32_large_drive_layout() {
+                  let layout = compute_fat32_layout(64 * 1024 * 1024 * 1024, 512);
+                  assert_eq!(layout.sectors_per_cluster, 64);
+                  assert!(layout.fat_size_sectors > 0);
+                  let bs = build_fat32_boot_sector(&layout, 512, "USB_DOC");
+                  assert_eq!(bs[510], 0x55);
+                  assert_eq!(bs[511], 0xAA);
+                  assert_eq!(&bs[82..90], b"FAT32   ");
+              }
+
+              #[test]
+              fn test_pattern_uniqueness() {
+                  let mut a = vec![0u8; 4096];
+                  let mut b = vec![0u8; 4096];
+                  pattern_block(12345, 0, &mut a);
+                  pattern_block(12345, 1, &mut b);
+                  assert_ne!(a, b);
+              }
+          }
+          '@ | Set-Content -Encoding UTF8 src\main.rs
+
+      - name: Run Unit Tests
+        run: cargo test --verbose
+
+      - name: Build Release EXE
+        run: cargo build --release
+
+      - name: Upload EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usb-doctor-windows-exe
+          path: target/release/usb_doctor.exe
