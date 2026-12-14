@@ -1,7 +1,6 @@
 name: Build Hypersonic A10 KVM Kernel
 
-on:
-  workflow_dispatch: # تشغيل يدوي من زر Run workflow في تبويب Actions
+on: [workflow_dispatch]
 
 jobs:
   build-kernel:
