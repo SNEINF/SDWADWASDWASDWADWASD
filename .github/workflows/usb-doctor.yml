@@ -53,7 +53,6 @@ jobs:
               FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
           };
           use winapi::um::winioctl::{
-              BusTypeUsb, PropertyStandardQuery, StorageDeviceProperty,
               DISK_GEOMETRY_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
               IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_IS_WRITABLE,
               IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR,
@@ -61,8 +60,12 @@ jobs:
           };
           use winapi::um::winnt::{
               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
-              GENERIC_READ, GENERIC_WRITE, HANDLE, LARGE_INTEGER,
+              GENERIC_READ, GENERIC_WRITE, HANDLE, LARGE_INTEGER, ULARGE_INTEGER,
           };
+
+          const STORAGE_DEVICE_PROPERTY: DWORD = 0;
+          const PROPERTY_STANDARD_QUERY: DWORD = 0;
+          const BUS_TYPE_USB: DWORD = 7;
 
           #[derive(Debug, Clone)]
           struct UsbDiskInfo {
@@ -135,8 +138,8 @@ jobs:
                   };
 
                   let mut query: STORAGE_PROPERTY_QUERY = unsafe { zeroed() };
-                  query.PropertyId = StorageDeviceProperty;
-                  query.QueryType = PropertyStandardQuery;
+                  query.PropertyId = STORAGE_DEVICE_PROPERTY;
+                  query.QueryType = PROPERTY_STANDARD_QUERY;
 
                   let mut desc_buf = vec![0u8; 1024];
                   let mut bytes_ret: DWORD = 0;
@@ -157,7 +160,7 @@ jobs:
                   }
 
                   let desc = unsafe { &*(desc_buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
-                  if desc.BusType != BusTypeUsb {
+                  if desc.BusType != BUS_TYPE_USB {
                       continue;
                   }
 
@@ -236,9 +239,9 @@ jobs:
                       continue;
                   }
 
-                  let mut free_avail: LARGE_INTEGER = unsafe { zeroed() };
-                  let mut total: LARGE_INTEGER = unsafe { zeroed() };
-                  let mut total_free: LARGE_INTEGER = unsafe { zeroed() };
+                  let mut free_avail: ULARGE_INTEGER = unsafe { zeroed() };
+                  let mut total: ULARGE_INTEGER = unsafe { zeroed() };
+                  let mut total_free: ULARGE_INTEGER = unsafe { zeroed() };
                   unsafe {
                       GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free);
                   }
@@ -250,8 +253,8 @@ jobs:
                       letter,
                       label: String::from_utf16_lossy(&label_buf[..label_len]),
                       fs_name: String::from_utf16_lossy(&fs_buf[..fs_len]),
-                      total_bytes: unsafe { *total.QuadPart() as u64 },
-                      free_bytes: unsafe { *total_free.QuadPart() as u64 },
+                      total_bytes: unsafe { *total.QuadPart() },
+                      free_bytes: unsafe { *total_free.QuadPart() },
                   });
               }
               vols
@@ -271,16 +274,16 @@ jobs:
           fn test_fake_usb_on_volume(letter: char, full_mode: bool) -> io::Result<()> {
               let root = format!("{}:\\", letter);
               let wide_root = to_wide(&root);
-              let mut free_avail: LARGE_INTEGER = unsafe { zeroed() };
-              let mut total: LARGE_INTEGER = unsafe { zeroed() };
-              let mut total_free: LARGE_INTEGER = unsafe { zeroed() };
+              let mut free_avail: ULARGE_INTEGER = unsafe { zeroed() };
+              let mut total: ULARGE_INTEGER = unsafe { zeroed() };
+              let mut total_free: ULARGE_INTEGER = unsafe { zeroed() };
               let ok = unsafe {
                   GetDiskFreeSpaceExW(wide_root.as_ptr(), &mut free_avail, &mut total, &mut total_free)
               };
               if ok == 0 {
                   return Err(io::Error::last_os_error());
               }
-              let free_bytes = unsafe { *free_avail.QuadPart() as u64 };
+              let free_bytes = unsafe { *free_avail.QuadPart() };
               let chunk_size: usize = 4 * 1024 * 1024;
               let max_chunks = (free_bytes.saturating_sub(16 * 1024 * 1024)) / (chunk_size as u64);
               if max_chunks == 0 {
