@@ -36,15 +36,72 @@ jobs:
             cp "$DEFCONFIG" .config
           fi
 
-      - name: Apply Exynos KVM Patch
+      - name: Apply Exynos KVM Patch and Fix Rejected Hunks
         working-directory: kernel
         run: |
           git apply --reject --whitespace=fix ../kvm-patch/kvm.patch || true
-          find . -name "*.rej" -print -exec cat {} + | tee ../patch_rejects.log || true
+          python3 - << 'EOF'
+          import os, re
+
+          def patch_file(path, fn):
+              with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                  src = f.read()
+              new = fn(src)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(new)
+              print(f"Patched {path}: changed={new != src}")
+
+          def fix_init_makefile(s):
+              if "vmm-kvm.o" in s:
+                  return s
+              target = "ifneq ($(CONFIG_ARCH_INIT_TASK),y)"
+              add = "ifeq ($(CONFIG_KVM), y)\nobj-y += _vmm.o vmm-kvm.o\nendif\n\n"
+              return s.replace(target, add + target, 1)
+
+          def fix_init_main(s):
+              if "preinit_hyp_mode" not in s:
+                  s = s.replace(
+                      "mm_init();",
+                      "mm_init();\n#ifdef CONFIG_KVM\n\tvoid preinit_hyp_mode(void);\n\tpreinit_hyp_mode();\n#endif",
+                      1,
+                  )
+              return s
+
+          def fix_arm_c(s):
+              s = s.replace("__hyp_set_vectors(kvm_get_idmap_vector());", "//__hyp_set_vectors(kvm_get_idmap_vector());")
+              s = s.replace(
+                  "stack_page = __this_cpu_read(kvm_arm_hyp_stack_page);",
+                  "stack_page = hyp_stack_base; //__this_cpu_read(kvm_arm_hyp_stack_page);",
+              )
+              s = s.replace(
+                  "__cpu_init_hyp_mode(boot_pgd_ptr, pgd_ptr, hyp_stack_ptr, vector_ptr);",
+                  "vmm_init_kvm(kvm_get_idmap_vector(), boot_pgd_ptr, pgd_ptr, hyp_stack_ptr, vector_ptr);",
+              )
+              pattern = r"\s*err = create_hyp_mappings\(__kvm_hyp_code_start, __kvm_hyp_code_end\);\s*if \(err\) \{\s*kvm_err\(\"Cannot map world-switch code\\n\"\);\s*goto out_free_mappings;\s*\}"
+              s = re.sub(pattern, "\n", s, count=1)
+              return s
+
+          def fix_arch_timer(s):
+              s = s.replace("timer->cntv_ctl |= ARCH_TIMER_CTRL_IT_MASK;", "//timer->cntv_ctl |= ARCH_TIMER_CTRL_IT_MASK;")
+              if "disable_percpu_irq(host_vtimer_irq);" not in s:
+                  s = re.sub(
+                      r"(kvm_timer_inject_irq\(vcpu\);\s*\n\s*return;\s*\n\s*\})",
+                      r"kvm_timer_inject_irq(vcpu);\n\t\tdisable_percpu_irq(host_vtimer_irq);\n\t\treturn;\n\t}\n\telse\n\t\tenable_percpu_irq(host_vtimer_irq, 0);",
+                      s,
+                      count=1,
+                  )
+              return s
+
+          patch_file("init/Makefile", fix_init_makefile)
+          patch_file("init/main.c", fix_init_main)
+          patch_file("arch/arm/kvm/arm.c", fix_arm_c)
+          patch_file("virt/kvm/arm/arch_timer.c", fix_arch_timer)
+          EOF
 
       - name: Configure Kernel
         working-directory: kernel
         run: |
+          export ANDROID_MAJOR_VERSION=r
           chmod +x scripts/config
           ./scripts/config --disable CONFIG_TIMA || true
           ./scripts/config --disable CONFIG_TIMA_RKP || true
@@ -56,20 +113,21 @@ jobs:
           ./scripts/config --enable CONFIG_KVM
           ./scripts/config --enable CONFIG_KVM_ARM_HOST || true
           ./scripts/config --enable CONFIG_VHOST_NET || true
-          make ARCH=arm64 olddefconfig
-          grep -E "CONFIG_KVM|CONFIG_VIRTUALIZATION|CONFIG_RKP|CONFIG_TIMA|CONFIG_UH" .config | tee ../kvm_config_check.log
+          make ARCH=arm64 HOSTCFLAGS="-fcommon" olddefconfig
+          grep -E "CONFIG_KVM|CONFIG_VIRTUALIZATION|CONFIG_RKP|CONFIG_TIMA|CONFIG_UH" .config | tee ../kvm_config_check.log || true
 
       - name: Build Kernel Image
         working-directory: kernel
         continue-on-error: true
         run: |
+          export ANDROID_MAJOR_VERSION=r
           if [ -d "prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin" ]; then
             export PATH="$PWD/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin:$PATH"
             export CROSS_COMPILE=aarch64-linux-android-
           else
             export CROSS_COMPILE=aarch64-linux-gnu-
           fi
-          make ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE -j$(nproc) Image 2>&1 | tee ../build.log
+          make ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE HOSTCFLAGS="-fcommon" -j$(nproc) Image 2>&1 | tee ../build.log
 
       - name: Upload Kernel Image and Logs
         if: always()
@@ -80,6 +138,5 @@ jobs:
             kernel/arch/arm64/boot/Image
             kernel/.config
             build.log
-            patch_rejects.log
             kvm_config_check.log
           if-no-files-found: ignore
